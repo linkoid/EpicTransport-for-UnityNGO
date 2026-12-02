@@ -13,7 +13,7 @@ namespace SplashOfSlimes.OnlineServices
 		{
 			if (utf8String == null) return default;
 
-			HashAlgorithm hashAlgorithm = new SHA256Managed();
+			using var hashAlgorithm = SHA256.Create();
 			var hash = hashAlgorithm.ComputeHash(utf8String.Bytes);
 			return BitConverter.ToUInt64(hash, 0);
 		}

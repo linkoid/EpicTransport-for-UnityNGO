@@ -24,14 +24,15 @@ namespace Netcode.Transports.Epic
 
 		public bool Equals(RecievedPacketInfo other)
 		{
-			return SocketId.SocketName.Equals(other.SocketId.SocketName)
-				&& RemoteUserId.ToString().Equals(other.RemoteUserId.ToString())
+			return string.Equals(SocketId.SocketName, other.SocketId.SocketName, StringComparison.Ordinal)
+				&& string.Equals(RemoteUserId?.ToString(), other.RemoteUserId?.ToString(), StringComparison.Ordinal)
 				&& Channel.Equals(other.Channel);
 		}
 
 		public override int GetHashCode()
 		{
-			return HashCode.Combine(SocketId, RemoteUserId, Channel);
+			// Must be consistent with Equals: hash the string values, not object references.
+			return HashCode.Combine(SocketId.SocketName, RemoteUserId?.ToString(), Channel);
 		}
 
 		public static bool operator ==(RecievedPacketInfo left, RecievedPacketInfo right)
