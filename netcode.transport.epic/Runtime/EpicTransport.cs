@@ -17,6 +17,32 @@ namespace Netcode.Transports.Epic
 	{
 		private const int EOS_P2P_MAX_PACKET_SIZE = 1170;
 
+		/// <summary>Maximum number of packets processed in a single poll (prevents a flood from stalling the frame).</summary>
+		private const int MaxPacketsPerPoll = 100;
+
+		/// <summary>
+		/// Maximum size of a single re-assembled fragmented message, in bytes.
+		/// Messages larger than this from a remote peer are dropped (protects against memory exhaustion).
+		/// </summary>
+		public int MaxFragmentedMessageSize { get => _maxFragmentedMessageSize; set => _maxFragmentedMessageSize = Math.Max(EOS_P2P_MAX_PACKET_SIZE, value); }
+
+		[SerializeField, Tooltip("Maximum size in bytes of a re-assembled fragmented message. Larger messages from peers are dropped.")]
+		private int _maxFragmentedMessageSize = 16 * 1024 * 1024;
+
+		/// <summary>
+		/// Optional filter for incoming connection requests (host only). Return false to reject the peer.
+		/// When null (default) every request is accepted, as before. Use together with NGO Connection Approval.
+		/// </summary>
+		public Func<ProductUserId, bool> ConnectionRequestFilter { get; set; }
+
+		/// <summary>Maximum simultaneous remote peers the host accepts. 0 (default) means unlimited.</summary>
+		public int MaxConnections { get => _maxConnections; set => _maxConnections = Math.Max(0, value); }
+
+		[SerializeField, Tooltip("Maximum simultaneous remote peers (host). 0 = unlimited.")]
+		private int _maxConnections = 0;
+
+		private readonly HashSet<string> activePeers = new();
+
 		private struct Timestamped<T>
 		{
 			public T Value;
@@ -63,6 +89,23 @@ namespace Netcode.Transports.Epic
 		{
 			public PacketHeader Header;
 			public ArraySegment<byte> Payload;
+
+			private const PacketFlags ValidFlags = PacketFlags.Fragment | PacketFlags.LastFragment;
+
+			/// <summary>Parses untrusted bytes. Returns false for malformed packets instead of throwing.</summary>
+			public static unsafe bool TryFromBytes(ArraySegment<byte> packetBytes, out Packet result)
+			{
+				result = default;
+				if (packetBytes.Array == null || packetBytes.Count < sizeof(PacketHeader)) return false;
+
+				try { result = FromBytes(packetBytes); }
+				catch (Exception) { return false; }
+
+				if ((result.Header.Flags & ~ValidFlags) != 0) return false;
+				// LastFragment is only meaningful together with Fragment.
+				if (result.Header.Flags.HasFlag(PacketFlags.LastFragment) && !result.Header.Flags.HasFlag(PacketFlags.Fragment)) return false;
+				return true;
+			}
 
 			public static unsafe Packet FromBytes(ArraySegment<byte> packetBytes)
 			{
@@ -138,7 +181,7 @@ namespace Netcode.Transports.Epic
 		/// </summary>
 		public RelayControl RelayControl { get => _relayControl; set => SetIfNotRunning(ref _relayControl, value, nameof(RelayControl)); }
 
-		[SerializeField, Tooltip("Setting for controlling whether relay servers are used.")]
+		[SerializeField, Tooltip("Setting for controlling whether relay servers are used. AllowRelays may use direct connections, which can reveal peers' IP addresses; use ForceRelays to hide them.")]
 		private RelayControl _relayControl = RelayControl.AllowRelays;
 
 		public PlatformInterface PlatformInterface { get => _platformInterface; set => SetIfNotRunning(ref _platformInterface, value, nameof(PlatformInterface)); }
@@ -194,6 +237,9 @@ namespace Netcode.Transports.Epic
 
 
 		private Dictionary<RecievedPacketInfo, List<byte[]>> fragmentedPackets = new();
+		private Dictionary<RecievedPacketInfo, int> fragmentedPacketSizes = new();
+		// Oversized messages being discarded: remaining fragments are skipped until LastFragment arrives.
+		private HashSet<RecievedPacketInfo> oversizedFragmentStreams = new();
 
 		/// <summary>
 		/// Set the <see cref="HostUserId"/> using the given <paramref name="hostUserIdString"/>.
@@ -266,6 +312,8 @@ namespace Netcode.Transports.Epic
 			}
 
 			p2pHandle = PlatformInterface.GetP2PInterface();
+			if (p2pHandle == null)
+				throw new InvalidOperationException($"Cannot {nameof(Initialize)} {nameof(EpicTransport)}: the platform returned no P2P interface.");
 			p2p = new EpicP2PWrapper(p2pHandle, LocalUserId);
 
 			var setRelayControlOptions = new SetRelayControlOptions()
@@ -314,7 +362,7 @@ namespace Netcode.Transports.Epic
 			if (HostUserId == null)
 				throw new InvalidOperationException($"Cannot {nameof(StartClient)}: {nameof(HostUserId)} has not been assigned");
 
-			transportSocket = GetSocketId(SocketCategory, HostUserId.ToString().GetHashCode(), transportSocketSuffix);
+			transportSocket = GetSocketId(SocketCategory, StableHash(HostUserId.ToString()), transportSocketSuffix);
 
 			//if (!AcceptPeerConnectionRequestsOn(transportSocket)) return false;
 
@@ -336,7 +384,7 @@ namespace Netcode.Transports.Epic
 
 			LogDeveloper($"StartServer()");
 
-			transportSocket = GetSocketId(SocketCategory, LocalUserId.ToString().GetHashCode(), transportSocketSuffix);
+			transportSocket = GetSocketId(SocketCategory, StableHash(LocalUserId.ToString()), transportSocketSuffix);
 
 			if (!AcceptPeerConnectionRequestsOn(transportSocket)) return false;
 
@@ -429,11 +477,24 @@ namespace Netcode.Transports.Epic
 		{
 			LogDeveloper($"Send({clientId}, ..., {networkDelivery})");
 			var remoteUserId = GetUserId(clientId);
+			if (remoteUserId == null)
+			{
+				LogWarning($"Send: unknown clientId {clientId}, packet dropped.");
+				return;
+			}
 
 			int splitSize;
 			unsafe { splitSize = EOS_P2P_MAX_PACKET_SIZE - sizeof(PacketHeader); }
 
-			if (networkDelivery == NetworkDelivery.ReliableFragmentedSequenced)
+			if (networkDelivery != NetworkDelivery.ReliableFragmentedSequenced && payload.Count > splitSize)
+			{
+				// Payload does not fit in a single EOS packet: fall back to reliable fragmentation
+				// instead of overflowing the send buffer.
+				LogWarning($"Payload of {payload.Count} bytes exceeds the EOS packet limit; sending as ReliableFragmentedSequenced instead of {networkDelivery}.");
+				networkDelivery = NetworkDelivery.ReliableFragmentedSequenced;
+			}
+
+			if (networkDelivery == NetworkDelivery.ReliableFragmentedSequenced && payload.Count > 0)
 			{
 
 				for (int i = 0; i < payload.Count; i += splitSize)
@@ -521,7 +582,7 @@ namespace Netcode.Transports.Epic
 
 			int frag_loop = 0;
 		RecievePacket:
-			if (frag_loop++ > 100)
+			if (frag_loop++ > MaxPacketsPerPoll)
 			{
 				Log("frag_loop ran for too long!");
 				return false;
@@ -535,11 +596,28 @@ namespace Netcode.Transports.Epic
 
 			if (packet.Header.Flags.HasFlag(PacketFlags.Fragment))
 			{
+				if (oversizedFragmentStreams.Contains(recievedPacketInfo))
+				{
+					if (packet.Header.Flags.HasFlag(PacketFlags.LastFragment)) oversizedFragmentStreams.Remove(recievedPacketInfo);
+					goto RecievePacket;
+				}
+
 				if (!fragmentedPackets.TryGetValue(recievedPacketInfo, out var fragments))
 				{
-					// XXX FIXME This is a Pseudo-Memory Leak!
 					fragmentedPackets[recievedPacketInfo] = fragments = new();
+					fragmentedPacketSizes[recievedPacketInfo] = 0;
 				}
+
+				// Bound the memory a remote peer can make us hold.
+				int newSize = fragmentedPacketSizes[recievedPacketInfo] + packet.Payload.Count;
+				if (newSize > MaxFragmentedMessageSize)
+				{
+					LogWarning($"Dropping fragmented message from {recievedPacketInfo.RemoteUserId}: exceeds {MaxFragmentedMessageSize} bytes.");
+					DiscardFragments(recievedPacketInfo);
+					if (!packet.Header.Flags.HasFlag(PacketFlags.LastFragment)) oversizedFragmentStreams.Add(recievedPacketInfo);
+					goto RecievePacket;
+				}
+				fragmentedPacketSizes[recievedPacketInfo] = newSize;
 				fragments.Add(packet.Payload.ToArray());
 
 				if (!packet.Header.Flags.HasFlag(PacketFlags.LastFragment))
@@ -550,15 +628,15 @@ namespace Netcode.Transports.Epic
 				else
 				{
 					LogDeveloper($"GOT END OF A FRAGMENTED PACKET!");
-					var length = fragments.Sum(x => x.Length);
-					byte[] combinedBytes = new byte[length];
-					int index = 0;
-					for (int i = 0; i < length; i += fragments[index++].Length)
+					byte[] combinedBytes = new byte[newSize];
+					int offset = 0;
+					foreach (var fragment in fragments)
 					{
-						fragments[index].CopyTo(combinedBytes, i);
+						Buffer.BlockCopy(fragment, 0, combinedBytes, offset, fragment.Length);
+						offset += fragment.Length;
 					}
-					payload = combinedBytes.ToArray();
-					fragments.Clear();
+					payload = combinedBytes;
+					DiscardFragments(recievedPacketInfo);
 				}
 			}
 			else
@@ -571,19 +649,51 @@ namespace Netcode.Transports.Epic
 			return true;
 		}
 
+		private void DiscardFragments(RecievedPacketInfo info)
+		{
+			fragmentedPackets.Remove(info);
+			fragmentedPacketSizes.Remove(info);
+		}
+
+		private void ClearFragmentState()
+		{
+			fragmentedPackets.Clear();
+			fragmentedPacketSizes.Clear();
+			oversizedFragmentStreams.Clear();
+		}
+
+		private void DiscardFragmentsFrom(ProductUserId remoteUserId)
+		{
+			if (remoteUserId == null) return;
+			var id = remoteUserId.ToString();
+			oversizedFragmentStreams.RemoveWhere(k => k.RemoteUserId?.ToString() == id);
+			var keys = fragmentedPackets.Keys.Where(k => k.RemoteUserId?.ToString() == id).ToList();
+			foreach (var key in keys) DiscardFragments(key);
+		}
+
 		private byte[] tempRecievePacketBytes = new byte[EOS_P2P_MAX_PACKET_SIZE];
 		private bool TryRecieveNextPacket(out RecievedPacketInfo recievedPacketInfo, out Packet packet)
 		{
 			packet = default;
 
-			if (!p2p.TryRecievePacket(tempRecievePacketBytes, out recievedPacketInfo, out var bytesWritten))
+			// Malformed packets from remote peers are skipped instead of aborting the poll.
+			for (int attempts = 0; attempts < MaxPacketsPerPoll; attempts++)
 			{
-				//Debug.LogError("Got error in TryRecievePacket, but not in TryGetNextRecievedPacketSize?");
-				return false;
-			}
+				if (!p2p.TryRecievePacket(tempRecievePacketBytes, out recievedPacketInfo, out var bytesWritten))
+				{
+					//Debug.LogError("Got error in TryRecievePacket, but not in TryGetNextRecievedPacketSize?");
+					return false;
+				}
 
-			packet = Packet.FromBytes(new ArraySegment<byte>(tempRecievePacketBytes, 0, (int)bytesWritten));
-			return true;
+				if (bytesWritten <= tempRecievePacketBytes.Length &&
+					Packet.TryFromBytes(new ArraySegment<byte>(tempRecievePacketBytes, 0, (int)bytesWritten), out packet))
+				{
+					return true;
+				}
+				LogWarning($"Dropped malformed packet ({bytesWritten} bytes) from {recievedPacketInfo.RemoteUserId}.");
+			}
+			recievedPacketInfo = default;
+			return false;
 		}
 
 		public override ulong GetCurrentRtt(ulong clientId)
@@ -596,8 +706,12 @@ namespace Netcode.Transports.Epic
 		{
 			LogDeveloper($"DisconnectLocalClient()");
 
+			if (p2p == null || HostUserId == null) return;
+
 			bool error = !p2p.TryCloseConnection(HostUserId, transportSocket);
 
+			DiscardFragmentsFrom(HostUserId);
+			activePeers.Remove(HostUserId.ToString());
 			remoteConnections.Remove(GetClientId(HostUserId));
 
 			if (error) return;
@@ -607,9 +721,12 @@ namespace Netcode.Transports.Epic
 		{
 			LogDeveloper($"DisconnectRemoteClient({clientId})");
 			var remoteUserId = GetUserId(clientId);
+			if (p2p == null || remoteUserId == null) return;
 
 			bool error = !p2p.TryCloseConnection(remoteUserId, transportSocket);
 
+			DiscardFragmentsFrom(remoteUserId);
+			activePeers.Remove(remoteUserId.ToString());
 			remoteConnections.Remove(clientId);
 
 			if (error) return;
@@ -618,6 +735,8 @@ namespace Netcode.Transports.Epic
 		public override void Shutdown()
 		{
 			LogDeveloper($"Shutdown()");
+
+			if (p2pHandle == null) { IsRunning = false; return; }
 
 			var closeServerConnectionsOptions = new CloseConnectionsOptions()
 			{
@@ -632,6 +751,13 @@ namespace Netcode.Transports.Epic
 			ClearNotificationIds(p2pHandle.RemoveNotifyPeerConnectionClosed, connectionClosedNotificationIds);
 
 			bool error = CheckResult(result1, nameof(p2pHandle.CloseConnections));
+
+			// Drop all per-session state so nothing stale leaks into the next session.
+			ClearFragmentState();
+			establishedConnections.Clear();
+			disconnections.Clear();
+			remoteConnections.Clear();
+			activePeers.Clear();
 
 			IsRunning = false;
 
@@ -655,6 +781,27 @@ namespace Netcode.Transports.Epic
 		{
 			float recieveTime = Time.realtimeSinceStartup;
 			LogDeveloper($"OnPeerConnectionRequest: {data.SocketId} {data.RemoteUserId}");
+
+			if (data.RemoteUserId == null) return;
+
+			var peerKey = data.RemoteUserId.ToString();
+			if (MaxConnections > 0 && !activePeers.Contains(peerKey) && activePeers.Count >= MaxConnections)
+			{
+				LogWarning($"Rejected connection from {data.RemoteUserId}: connection limit ({MaxConnections}) reached.");
+				return;
+			}
+			if (ConnectionRequestFilter != null)
+			{
+				bool allowed;
+				try { allowed = ConnectionRequestFilter(data.RemoteUserId); }
+				catch (Exception e) { LogError($"ConnectionRequestFilter threw: {e}"); allowed = false; }
+				if (!allowed)
+				{
+					LogWarning($"Rejected connection from {data.RemoteUserId} by {nameof(ConnectionRequestFilter)}.");
+					return;
+				}
+			}
+
 			var options = new AcceptConnectionOptions()
 			{
 				LocalUserId = data.LocalUserId,
@@ -675,6 +822,7 @@ namespace Netcode.Transports.Epic
 			float recieveTime = Time.realtimeSinceStartup;
 			LogDeveloper($"OnPeerConnectionEstablished: {data.SocketId} {data.RemoteUserId}");
 			if (data.ConnectionType == ConnectionEstablishedType.Reconnection) return;
+			if (data.RemoteUserId != null) activePeers.Add(data.RemoteUserId.ToString());
 			establishedConnections.Enqueue(new(data, recieveTime));
 		}
 
@@ -687,6 +835,8 @@ namespace Netcode.Transports.Epic
 		{
 			float recieveTime = Time.realtimeSinceStartup;
 			LogDeveloper($"OnPeerConnectionClosed: {data.SocketId} {data.RemoteUserId}");
+			DiscardFragmentsFrom(data.RemoteUserId);
+			if (data.RemoteUserId != null) activePeers.Remove(data.RemoteUserId.ToString());
 			disconnections.Enqueue(new(data, recieveTime));
 		}
 
@@ -696,9 +846,20 @@ namespace Netcode.Transports.Epic
 
 		private ulong GetClientId(ProductUserId productUserId)
 		{
-			if (productUserId == HostUserId) return ServerClientId;
+			if (productUserId == null) return default;
+
+			// Compare by value: HostUserId may be a freshly created object, so reference equality is unreliable.
+			var host = HostUserId;
+			var idString = productUserId.ToString();
+			if (host != null && idString == host.ToString()) return ServerClientId;
 
 			var clientId = ((Utf8String)productUserId).GetHashCodeUInt64();
+			// Never collide with the server id or with a different peer (deterministic probing).
+			while (clientId == ServerClientId ||
+				(remoteConnections.TryGetValue(clientId, out var existing) && existing.ToString() != idString))
+			{
+				clientId++;
+			}
 			remoteConnections[clientId] = productUserId;
 			return clientId;
 		}
@@ -707,7 +868,7 @@ namespace Netcode.Transports.Epic
 		{
 			if (clientId == ServerClientId) return HostUserId;
 
-			return remoteConnections[clientId];
+			return remoteConnections.TryGetValue(clientId, out var userId) ? userId : null;
 		}
 
 		private PacketReliability GetPacketReliability(NetworkDelivery networkDelivery)
@@ -775,6 +936,26 @@ namespace Netcode.Transports.Epic
 			}
 		}
 
+
+		/// <summary>
+		/// Deterministic FNV-1a hash. string.GetHashCode() is not guaranteed to be identical
+		/// across platforms/runtimes, which could make host and client compute different socket names.
+		/// </summary>
+		private static int StableHash(string value)
+		{
+			unchecked
+			{
+				uint hash = 2166136261;
+				if (value != null)
+				{
+					foreach (char c in value)
+					{
+						hash = (hash ^ c) * 16777619;
+					}
+				}
+				return (int)hash;
+			}
+		}
 
 		private static SocketId GetSocketId(string category, int instanceId, string suffix)
 		{
